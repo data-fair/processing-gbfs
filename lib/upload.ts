@@ -5,6 +5,7 @@ import util from 'node:util'
 import fs from 'fs-extra'
 import FormData from 'form-data'
 import type { PartOf } from './fragments.ts'
+import { dfRetry, isTransient } from './retry.ts'
 import { REFRESHABLE_PROPS, RESOURCE_LOG_NAMES, RESOURCE_TITLES, type DataResourceKey, type ResourceKey, type SchemaProperty } from './schemas.ts'
 
 export interface DatasetRef {
@@ -15,27 +16,6 @@ export interface DatasetRef {
 
 /** Lines are sent in batches so a service with many vehicles does not build one huge request. */
 const BATCH_SIZE = 1000
-
-/**
- * The worker's axios retries GET/PUT/DELETE on 429/5xx but never POST/PATCH: data-fair
- * answers 429 when it is overloaded, and a write refused that way was not applied, so
- * it is safe to send again. The request is rebuilt by `fn` on each attempt (a form
- * body is a stream that can only be read once).
- */
-export const dfRetry = async <T>(fn: () => Promise<T>, log: LogFunctions, retries = 3, delayMs = 10000): Promise<T> => {
-  let attempt = 0
-  while (true) {
-    try {
-      return await fn()
-    } catch (err: any) {
-      const status = err?.status ?? err?.response?.status
-      if (status !== 429 || attempt >= retries) throw err
-      attempt++
-      await log.warning(`Data Fair answered 429 (too many requests), retrying in ${delayMs / 1000} s (attempt ${attempt}/${retries})`)
-      await new Promise(resolve => setTimeout(resolve, delayMs))
-    }
-  }
-}
 
 /** Axios hides the reason given by data-fair inside response.data; JSON.stringify(err) drops it. */
 export const describeError = (err: any) => {
@@ -65,7 +45,7 @@ export const createMetadataDataset = async (
     description,
     isMetaOnly: true,
     extras: { processingId }
-  }), log)).data
+  }), log, { label: `Creating "${title}"`, creates: true })).data
   await log.info(`Dataset created: ${dataset.title} (${dataset.id})`)
   return { key: 'system', id: dataset.id, title: dataset.title }
 }
@@ -87,7 +67,7 @@ export const createDataDataset = async (
     origin,
     extras: { processingId },
     ...(partOf ? { partOf } : {})
-  }), log)).data
+  }), log, { label: `Creating "${title}"`, creates: true })).data
   await log.info(`Dataset created: ${dataset.title} (${dataset.id})`)
   return { key, id: dataset.id, title: dataset.title }
 }
@@ -160,7 +140,7 @@ export const refreshSchema = async (
   if (concepts.length) await log.info(`Concepts set on "${ref.title}": ${concepts.join(', ')}`)
   await log.info(`Updating the schema of "${ref.title}"`)
   try {
-    await dfRetry(() => axios.patch(`api/v1/datasets/${ref.id}`, { schema: merged }), log)
+    await dfRetry(() => axios.patch(`api/v1/datasets/${ref.id}`, { schema: merged }), log, { label: `Schema of "${ref.title}"` })
   } catch (err: any) {
     throw new Error(`Failed to update the schema of "${ref.title}": ${describeError(err)}`)
   }
@@ -190,7 +170,7 @@ export const replaceLines = async (
     const url = `api/v1/datasets/${ref.id}/_bulk_lines${index === 0 ? '?drop=true' : ''}`
     let summary: any
     try {
-      summary = (await dfRetry(() => axios.post(url, batch), log)).data
+      summary = (await dfRetry(() => axios.post(url, batch), log, { label: `Lines of "${ref.title}"` })).data
     } catch (err: any) {
       throw new Error(`Failed to send the lines to "${ref.title}": ${describeError(err)}`)
     }
@@ -232,10 +212,17 @@ export const uploadAttachments = async (axios: AxiosInstance, ref: DatasetRef, f
         const formData = new FormData()
         formData.append('attachment', fs.createReadStream(filePath), { filename: name })
         return sendForm(axios, `api/v1/datasets/${ref.id}/metadata-attachments`, formData)
-      }, log)
+      }, log, { label: `Attachment ${name}` })
       uploaded.push({ title: name, file: response.data })
     } catch (err: any) {
-      throw new Error(`Failed to upload the attachment ${name}: ${describeError(err)}`)
+      // the lines are already up to date and data-fair keeps the previous version of the file:
+      // not worth failing the run. An error in the log still notifies the owner, a warning does not
+      const transient = isTransient(err)
+      await log[transient ? 'warning' : 'error'](`Failed to upload the attachment ${name}, its previous version is kept: ${describeError(err)}`)
+      if (transient) {
+        await log.warning('Data Fair is not available enough: the next attachments are left as they are')
+        break
+      }
     }
   }
   if (!uploaded.length) return
@@ -257,7 +244,7 @@ export const uploadAttachments = async (axios: AxiosInstance, ref: DatasetRef, f
         title
       })
     }
-    await dfRetry(() => axios.patch(`api/v1/datasets/${ref.id}`, { attachments }), log)
+    await dfRetry(() => axios.patch(`api/v1/datasets/${ref.id}`, { attachments }), log, { label: `Attachments list of "${ref.title}"` })
   } catch (err: any) {
     throw new Error(`Failed to update the attachments list of "${ref.title}": ${describeError(err)}`)
   }
@@ -289,7 +276,7 @@ export const syncRelatedDatasets = async (axios: AxiosInstance, refs: DatasetRef
       const related = [...foreign, ...siblings]
       const current = dataset.relatedDatasets ?? []
       if (JSON.stringify(current) === JSON.stringify(related)) continue
-      await dfRetry(() => axios.patch(`api/v1/datasets/${ref.id}`, { relatedDatasets: related }), log)
+      await dfRetry(() => axios.patch(`api/v1/datasets/${ref.id}`, { relatedDatasets: related }), log, { label: `Related datasets of "${ref.title}"` })
     } catch (err: any) {
       throw new Error(`Failed to update the related datasets of "${ref.title}": ${describeError(err)}`)
     }

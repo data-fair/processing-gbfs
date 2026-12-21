@@ -1,6 +1,7 @@
 import type { AxiosInstance } from 'axios'
 import type { LogFunctions } from '@data-fair/lib-common-types/processings.js'
-import { describeError, dfRetry } from './upload.ts'
+import { dfRetry } from './retry.ts'
+import { describeError } from './upload.ts'
 
 /**
  * Grouping the family under the metadata dataset relies on data-fair fragments: a
@@ -42,7 +43,7 @@ export const attachToParent = async (
   }
 
   try {
-    await dfRetry(() => axios.patch(`api/v1/datasets/${live.id}`, { partOf: partOfParent(parentId) }), log)
+    await dfRetry(() => axios.patch(`api/v1/datasets/${live.id}`, { partOf: partOfParent(parentId) }), log, { label: `Grouping of "${label}"` })
   } catch (err: any) {
     await log.warning(`Could not attach "${label}" to the metadata dataset: ${describeError(err)}`)
     return false
