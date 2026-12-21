@@ -53,6 +53,23 @@ par `lib/gbfs/normalize.ts`, et le reste du code ne voit que la forme 3.0 :
 Un flux que le service ne publie pas est signalé puis ignoré : le jeu de données
 correspondant n'est pas produit, les autres le sont.
 
+## Pannes du service ou de data-fair
+
+Le traitement tourne souvent, et l'exécution suivante arrive vite : une panne passagère
+donne un avertissement dans le journal, pas un échec.
+
+| Situation | Effet |
+|---|---|
+| Un flux ne répond pas (délai dépassé, coupure réseau, 408, 429, 5xx) | Il est redemandé jusqu'à 3 fois, après les autres. La lecture s'arrête au bout de 3 minutes. |
+| Un flux reste indisponible | Les jeux qui en dépendent gardent leur contenu, les autres sont mis à jour. |
+| Le service entier est indisponible | Aucun jeu n'est modifié, l'exécution se termine avec un avertissement. |
+| Un flux est introuvable (404) ou illisible | Même effet, mais en erreur dans le journal : le propriétaire est notifié. Si c'est `gbfs.json`, l'exécution échoue. |
+| Data-fair refuse une écriture (408, 429, 5xx) | Elle est renvoyée jusqu'à 3 fois, sauf la création d'un jeu, renvoyée seulement sur un 429. |
+| Une pièce jointe ne passe toujours pas | Sa version précédente est conservée, l'exécution continue. |
+
+À la création, un flux manquant fait échouer l'exécution avant de créer quoi que ce soit :
+un jeu absent de la première exécution ne serait jamais produit par les suivantes.
+
 ## Validation
 
 Le traitement s'appuie sur [gbfs-validator](https://github.com/MobilityData/gbfs-validator),
@@ -61,8 +78,11 @@ le validateur de référence de la communauté GBFS — celui qui alimente
 embarqué comme dépendance et **tourne dans le traitement** : le flux n'est envoyé à aucun
 service tiers, contrairement au plugin GTFS qui poste son archive à un
 `transport-validator`. En contrepartie il relit lui-même les fichiers du service avec son
-propre client HTTP, ce qui double les requêtes vers celui-ci, et n'offre aucun moyen
-d'interrompre une validation en cours.
+propre client HTTP, ce qui double les requêtes vers celui-ci. Une validation qui dépasse
+2 minutes est abandonnée : l'import continue avec un avertissement, sauf en mode
+« Valider uniquement » ou avec l'option « Échouer si le flux contient des anomalies ».
+Sur une planification toutes les 5 minutes, mieux vaut décocher la validation et la
+confier à un second traitement, en mode « Valider uniquement » et moins fréquent.
 
 L'onglet **Traitement** en règle l'usage :
 

@@ -6,8 +6,7 @@
  * Where the GTFS plugin posts its archive to a transport-validator daemon, this one
  * runs in the processing: nothing is sent to a third party. The price is that the
  * validator refetches the service's files with its own HTTP client, so a validated
- * run downloads the feeds twice. It also offers no way to abort a validation in
- * flight, hence the stop checks around the call rather than inside it.
+ * run downloads the feeds twice.
  */
 import GBFS, { type GbfsFileResult, type GbfsSchemaError, type GbfsValidationResult } from 'gbfs-validator'
 import { SsrfHttpAgent, SsrfHttpsAgent, getSsrfRules } from '@data-fair/lib-node/ssrf.js'
@@ -39,15 +38,38 @@ export interface ValidationSummary {
   blockingFiles: string[]
 }
 
-/** Run the validator against a discovery URL. */
-export const validateFeed = async (url: string, version?: string): Promise<GbfsValidationResult> => {
-  const validator = new GBFS(url, { version: version || null })
+const VALIDATION_TIMEOUT = 120000
+
+/**
+ * Run the validator against a discovery URL, undefined when it takes longer than `timeout`:
+ * its requests have no timeout of their own and once blocked a run for 14 minutes.
+ */
+export const validateFeed = async (url: string, timeout = VALIDATION_TIMEOUT): Promise<GbfsValidationResult | undefined> => {
+  const validator = new GBFS(url, { version: null })
   // the validator fetches the discovery URL and the feed URLs it declares with its own got client:
   // give it the public agents of lib-node, they refuse non public addresses (SSRF protection)
   // (built from ssrf.js: http-agents.js needs the prom-client peer dependency)
   const rules = getSsrfRules()
-  validator.gotOptions.agent = { http: new SsrfHttpAgent({}, rules), https: new SsrfHttpsAgent({}, rules) }
-  return await validator.validation()
+  const agent = { http: new SsrfHttpAgent({}, rules), https: new SsrfHttpsAgent({}, rules) }
+  validator.gotOptions.agent = agent
+  let expired = false
+  // 0 means no retry: requests cut below must not start again behind the import
+  validator.gotOptions.retry = { calculateDelay: ({ computedValue }) => expired ? 0 : computedValue }
+
+  let timer: NodeJS.Timeout | undefined
+  const expiration = new Promise<undefined>(resolve => {
+    timer = setTimeout(() => {
+      expired = true
+      resolve(undefined)
+      agent.http.destroy()
+      agent.https.destroy()
+    }, timeout)
+  })
+  try {
+    return await Promise.race([validator.validation(), expiration])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**

@@ -2,7 +2,7 @@ import type { ProcessingContext } from '@data-fair/lib-common-types/processings.
 import type { ProcessingConfig } from '#types/processingConfig/index.ts'
 import path from 'node:path'
 import fs from 'fs-extra'
-import { discover, loadFeeds } from './gbfs/fetch.ts'
+import { FeedError, discover, loadFeeds, type GbfsService } from './gbfs/fetch.ts'
 import type { GbfsDocument } from './gbfs/normalize.ts'
 import { buildReference } from './gbfs/reference.ts'
 import { buildStations } from './gbfs/stations.ts'
@@ -25,6 +25,9 @@ import {
   type DatasetRef
 } from './upload.ts'
 import { attachToParent, partOfParent } from './fragments.ts'
+
+/** Two runs are often 5 minutes apart: reading the service must not take that long. */
+const READ_BUDGET = 180000
 
 let shouldBeStopped = false
 
@@ -139,18 +142,24 @@ export const run = async (context: ProcessingContext<ProcessingConfig>) => {
     const result = await validateFeed(config.url)
     throwIfStopped()
 
-    const summary = summarize(result)
-    await logValidation(result, summary, maxIssues, log)
+    if (!result) {
+      const message = 'The validation was abandoned: the service takes too long to answer'
+      if (mode === 'validate' || config.failOnError) throw new Error(message)
+      await log.warning(message)
+    } else {
+      const summary = summarize(result)
+      await logValidation(result, summary, maxIssues, log)
 
-    if (mode === 'validate') {
-      if (summary.blockingFiles.length) {
-        throw new Error(`The GBFS feed is not usable, blocking issues in: ${summary.blockingFiles.join(', ')}`)
+      if (mode === 'validate') {
+        if (summary.blockingFiles.length) {
+          throw new Error(`The GBFS feed is not usable, blocking issues in: ${summary.blockingFiles.join(', ')}`)
+        }
+        await log.info('Validation done')
+        return
       }
-      await log.info('Validation done')
-      return
-    }
-    if (config.failOnError && summary.blockingFiles.length) {
-      throw new Error(`The feed has blocking issues in ${summary.blockingFiles.join(', ')}: import stopped (the "fail if the feed contains issues" option is on)`)
+      if (config.failOnError && summary.blockingFiles.length) {
+        throw new Error(`The feed has blocking issues in ${summary.blockingFiles.join(', ')}: import stopped (the "fail if the feed contains issues" option is on)`)
+      }
     }
   }
 
@@ -163,7 +172,17 @@ export const run = async (context: ProcessingContext<ProcessingConfig>) => {
       : 'No dataset to update: fill in at least one line')
   }
 
-  const service = await discover(config.url, language, axios, log)
+  const readOptions = { deadline: Date.now() + READ_BUDGET, checkStopped: throwIfStopped }
+  let service: GbfsService
+  try {
+    service = await discover(config.url, language, axios, log, readOptions)
+  } catch (err: any) {
+    // nothing to keep when the datasets do not exist yet, and a wrong URL has to be fixed
+    if (create || !(err instanceof FeedError) || !err.transient) throw err
+    await log.warning(err.message)
+    await log.warning('The GBFS service is unavailable: the datasets keep their previous content until the next run')
+    return
+  }
   throwIfStopped()
 
   // a resource whose feed the service does not publish is dropped here rather than
@@ -180,11 +199,27 @@ export const run = async (context: ProcessingContext<ProcessingConfig>) => {
 
   await log.step('Reading the feeds')
   await log.info(`Datasets to produce: ${wanted.map(key => RESOURCE_LOG_NAMES[key]).join(', ')}`)
-  const documents = await loadFeeds(service, feedsFor(wanted, Object.keys(service.feedUrls)), axios, log)
+  const { documents, failures } = await loadFeeds(service, feedsFor(wanted, Object.keys(service.feedUrls)), axios, log, readOptions)
   throwIfStopped()
+  // a dataset left out of the creation would never be produced by the next runs
+  const unavailable = [...failures.values()].some(failure => failure.transient)
+  if (failures.size && (create || (!unavailable && !Object.keys(documents).length))) throw [...failures.values()][0]
+  // an error in the log notifies the owner without failing the run, a warning does not
+  for (const failure of failures.values()) await log[failure.transient ? 'warning' : 'error'](failure.message)
+  if (failures.size && !Object.keys(documents).length) {
+    await log.warning('No feed could be read: the datasets keep their previous content until the next run')
+    return
+  }
 
   const reference = buildReference(documents, language)
-  const dataKeys = wanted.filter((key): key is DataResourceKey => key !== 'system')
+  const dataKeys: DataResourceKey[] = []
+  for (const key of wanted) {
+    if (key === 'system') continue
+    const { required, optional } = RESOURCE_FEEDS[key]
+    const missing = [required, ...optional].filter(name => failures.has(name))
+    if (missing.length) await log.warning(`${RESOURCE_LOG_NAMES[key]}: previous content kept, ${missing.join(' and ')} could not be read`)
+    else dataKeys.push(key)
+  }
   const produced = new Map<DataResourceKey, Record<string, any>[]>()
   for (const key of dataKeys) {
     throwIfStopped()
